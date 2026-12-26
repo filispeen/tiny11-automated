@@ -397,10 +397,10 @@ runs:
           "is_split=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
         } else {
           Write-Output "ISO exceeds GitHub Release 2 GiB asset limit -> creating 1900 MB store-mode 7z volumes..."
-          $sevenZip = Get-Command 7z -ErrorAction SilentlyContinue
-          if (-not $sevenZip) { $sevenZip = Get-Item 'C:\Program Files\7-Zip\7z.exe' }
+          $sevenZipCmd = Get-Command 7z -ErrorAction SilentlyContinue
+          $sevenZipExe = if ($sevenZipCmd) { $sevenZipCmd.Source } elseif (Test-Path 'C:\Program Files\7-Zip\7z.exe') { 'C:\Program Files\7-Zip\7z.exe' } else { throw "7-Zip (7z.exe) not found on runner." }
           $archiveBase = Join-Path $releaseDir "$($env:ISO_NAME).7z"
-          & $sevenZip.Source a -mx=0 -v1900m "$archiveBase" "$($env:ISO_NAME)"
+          & $sevenZipExe a -mx=0 -v1900m "$archiveBase" "$($env:ISO_NAME)"
           if ($LASTEXITCODE -ne 0) {
             throw "7z volume splitting failed with exit code $LASTEXITCODE."
           }

@@ -95,7 +95,7 @@ function Invoke-UupApi {
         "{0}={1}" -f [uri]::EscapeDataString($k), [uri]::EscapeDataString([string]$Query[$k])
     }
     $qs = $pairs -join '&'
-    $uri = if ($qs) { "https://api.uupdump.net/$Endpoint?$qs" } else { "https://api.uupdump.net/$Endpoint" }
+    $uri = if ($qs) { "https://api.uupdump.net/${Endpoint}?$qs" } else { "https://api.uupdump.net/${Endpoint}" }
 
     $maxAttempts = 6
     for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
@@ -322,14 +322,15 @@ $converterArchive = Join-Path $WorkDir 'uup-converter-wimlib.7z'
 Write-Output "Downloading uup-converter-wimlib from $converterUrl ..."
 Invoke-WebRequest -Uri $converterUrl -OutFile $converterArchive -Headers @{ 'User-Agent' = $UserAgent } -TimeoutSec 120
 
-$sevenZip = Get-Command 7z -ErrorAction SilentlyContinue
-if (-not $sevenZip) {
-    $sevenZip = Get-Item 'C:\Program Files\7-Zip\7z.exe' -ErrorAction SilentlyContinue
-}
-if (-not $sevenZip) {
+$sevenZipCmd = Get-Command 7z -ErrorAction SilentlyContinue
+$sevenZipExe = if ($sevenZipCmd) {
+    $sevenZipCmd.Source
+} elseif (Test-Path 'C:\Program Files\7-Zip\7z.exe') {
+    'C:\Program Files\7-Zip\7z.exe'
+} else {
     throw "7-Zip (7z.exe) not found on runner."
 }
-& $sevenZip.Source x -y "-o$converterDir" "$converterArchive" | Out-Null
+& $sevenZipExe x -y "-o$converterDir" "$converterArchive" | Out-Null
 if ($LASTEXITCODE -ne 0) {
     throw "Failed to extract uup-converter-wimlib archive (exit code $LASTEXITCODE)."
 }
