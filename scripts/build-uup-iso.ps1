@@ -129,7 +129,7 @@ function Select-LatestBuild {
         [string]$Version,
         [string]$Arch
     )
-    Write-Output "Querying UUP dump for latest Windows 11 $Version ($Arch)..."
+    Write-Host "Querying UUP dump for latest Windows 11 $Version ($Arch)..."
     $res = Invoke-UupApi -Endpoint 'listid.php' -Query @{
         search     = "Windows 11 $Version $Arch"
         sortByDate = '1'
@@ -169,7 +169,7 @@ function Get-ConverterArchiveUrl {
             } -Descending |
             Select-Object -First 1
         if ($best -and $best.download_url) {
-            Write-Output "Resolved latest uup-converter-wimlib: $($best.name)"
+            Write-Host "Resolved latest uup-converter-wimlib: $($best.name)"
             return $best.download_url
         }
     } catch {
