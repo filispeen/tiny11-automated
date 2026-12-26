@@ -31,6 +31,9 @@ param(
     [bool]$IntegrateUpdates = $true,
 
     [Parameter(Mandatory = $false)]
+    [bool]$SkipApps = $false,
+
+    [Parameter(Mandatory = $false)]
     [string]$OutputIsoPath = 'Win11_Source.iso',
 
     [Parameter(Mandatory = $false)]
@@ -344,9 +347,11 @@ $ini = Get-Content -Path $configPath -Raw
 $updFlag = if ($IntegrateUpdates) { '1' } else { '0' }
 $ini = Set-IniKey -Content $ini -Key 'AutoStart'    -Value '1'
 $ini = Set-IniKey -Content $ini -Key 'AutoExit'     -Value '1'
+$skipAppsFlag = if ($SkipApps) { '1' } else { '0' }
 $ini = Set-IniKey -Content $ini -Key 'AddUpdates'   -Value $updFlag
-$ini = Set-IniKey -Content $ini -Key 'Cleanup'      -Value $updFlag
-$ini = Set-IniKey -Content $ini -Key 'ResetBase'    -Value $updFlag
+$ini = Set-IniKey -Content $ini -Key 'Cleanup'      -Value '0'
+$ini = Set-IniKey -Content $ini -Key 'ResetBase'    -Value '0'
+$ini = Set-IniKey -Content $ini -Key 'SkipApps'     -Value $skipAppsFlag
 $ini = Set-IniKey -Content $ini -Key 'NetFx3'       -Value '0'
 $ini = Set-IniKey -Content $ini -Key 'wim2esd'      -Value '0'
 $ini = Set-IniKey -Content $ini -Key 'SkipISO'      -Value '0'

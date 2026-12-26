@@ -26,6 +26,10 @@ inputs:
     description: 'Integrate latest cumulative updates during UUP conversion (true/false)'
     required: false
     default: 'true'
+  skip_apps:
+    description: 'Skip Store inbox apps integration in UUP conversion (true/false)'
+    required: false
+    default: 'false'
   output_iso:
     description: 'Output ISO file path'
     required: false
@@ -48,6 +52,16 @@ outputs:
 runs:
   using: composite
   steps:
+    - name: Disable runner host real-time Defender scanning
+      shell: pwsh
+      run: |
+        try {
+          Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction Stop
+          Write-Output "Disabled runner host real-time Defender scanning for faster DISM I/O (guest ISO is unaffected)."
+        } catch {
+          Write-Warning "Could not disable runner real-time Defender scanning: $($_.Exception.Message)"
+        }
+
     - name: Ensure aria2c is installed
       shell: pwsh
       run: |
@@ -67,6 +81,7 @@ runs:
         INPUT_EDITION: ${{ inputs.edition }}
         INPUT_LANGUAGE: ${{ inputs.language }}
         INPUT_INTEGRATE_UPDATES: ${{ inputs.integrate_updates }}
+        INPUT_SKIP_APPS: ${{ inputs.skip_apps }}
         INPUT_OUTPUT_ISO: ${{ inputs.output_iso }}
       run: |
         $ErrorActionPreference = 'Stop'
@@ -122,6 +137,7 @@ runs:
 
         Write-Output "No windows_iso_url provided — building source ISO directly from UUP dump..."
         $integrate = ($env:INPUT_INTEGRATE_UPDATES -eq 'true')
+        $skipApps = ($env:INPUT_SKIP_APPS -eq 'true')
         $metaPath = "uup-source-meta.json"
 
         & .\scripts\build-uup-iso.ps1 `
@@ -130,6 +146,7 @@ runs:
           -Edition $env:INPUT_EDITION `
           -Language $env:INPUT_LANGUAGE `
           -IntegrateUpdates $integrate `
+          -SkipApps $skipApps `
           -OutputIsoPath $outIso `
           -MetadataOutPath $metaPath
 

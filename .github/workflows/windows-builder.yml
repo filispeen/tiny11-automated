@@ -402,6 +402,7 @@ jobs:
           edition: ${{ matrix.job.edition }}
           language: ${{ matrix.job.language }}
           integrate_updates: ${{ matrix.job.integrate_updates }}
+          skip_apps: ${{ matrix.job.variant != 'standard' && 'true' || 'false' }}
           output_iso: Win11_Source.iso
 
       - name: Resolve fallback build number from source metadata

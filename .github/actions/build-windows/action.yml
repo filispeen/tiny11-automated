@@ -98,8 +98,34 @@ runs:
           throw "Insufficient free space on C: (${freeC} GB free, need at least 20 GB)."
         }
 
+        try {
+          Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction Stop
+          Write-Output "Disabled runner host real-time Defender scanning for faster DISM I/O (guest ISO is unaffected)."
+        } catch {
+          Write-Warning "Could not disable runner real-time Defender scanning: $($_.Exception.Message)"
+        }
+
         $startUnix = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
         "BUILD_START_UNIX=$startUnix" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+    - name: Install wimlib-imagex for fast multi-threaded WIM/ESD export
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        if (-not (Get-Command wimlib-imagex -ErrorAction SilentlyContinue)) {
+          $wimlibDir = Join-Path $env:RUNNER_TEMP 'wimlib'
+          $zipPath = Join-Path $env:RUNNER_TEMP 'wimlib.zip'
+          try {
+            Write-Output "Downloading wimlib-1.14.4..."
+            Invoke-WebRequest -Uri 'https://wimlib.net/downloads/wimlib-1.14.4-windows-x86_64-bin.zip' -OutFile $zipPath -TimeoutSec 60
+            Expand-Archive -Path $zipPath -DestinationPath $wimlibDir -Force
+            Remove-Item -Path $zipPath -Force -ErrorAction SilentlyContinue
+            $wimlibDir | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+            Write-Output "Installed wimlib-imagex into $wimlibDir"
+          } catch {
+            Write-Warning "Could not install wimlib-imagex ($($_.Exception.Message)); builders will fall back to DISM."
+          }
+        }
 
     - name: Validate Core-Gaming profiles
       if: ${{ inputs.variant == 'core-gaming' }}
@@ -217,6 +243,11 @@ runs:
         $params = @{
           ISO   = $env:INPUT_ISO_DRIVE
           INDEX = [int]$env:INPUT_IMAGE_INDEX
+        }
+        $dDrive = Get-PSDrive -Name D -ErrorAction SilentlyContinue
+        if ($dDrive -and ($dDrive.Free / 1GB) -ge 20) {
+          $params.SCRATCH = 'D'
+          Write-Output "Using fast D: drive for builder scratch space ($([math]::Round($dDrive.Free / 1GB, 1)) GB free)."
         }
         if ($env:INPUT_SKIP_CLEANUP -eq 'true') {
           $params.SkipCleanup = $true

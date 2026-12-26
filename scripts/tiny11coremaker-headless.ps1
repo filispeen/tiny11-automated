@@ -1658,10 +1658,16 @@ function Dismount-AndExport {
     Write-Log "Dismounting install.wim..."
     Dismount-WindowsImage -Path $scratchDir -Save
 
-    Write-Log "Exporting image with maximum compression (this may take 15-20 minutes)..."
     $tempWim = "$tiny11Dir\sources\install2.wim"
-    & Dism.exe /Export-Image /SourceImageFile:$wimFilePath /SourceIndex:$INDEX `
-        /DestinationImageFile:$tempWim /Compress:max | Out-Null
+    $wimlib = Get-Command wimlib-imagex -ErrorAction SilentlyContinue
+    if ($wimlib) {
+        Write-Log "Exporting install.wim with wimlib-imagex (LZX, multi-threaded)..."
+        & $wimlib.Source export $wimFilePath $INDEX $tempWim --compress=LZX | Out-Null
+    } else {
+        Write-Log "Exporting install.wim with DISM (/Compress:max)..."
+        & Dism.exe /Export-Image /SourceImageFile:$wimFilePath /SourceIndex:$INDEX `
+            /DestinationImageFile:$tempWim /Compress:max | Out-Null
+    }
 
     # Never delete the source image if the export above failed. A failed export that
     # still deletes install.wim leaves the ISO with no install image at all, and
@@ -1751,10 +1757,15 @@ function Process-BootImage {
 }
 
 function Convert-ToESD {
-    Write-Log "Converting to ESD format for maximum compression (this may take 20-30 minutes)..."
-
     $esdPath = "$tiny11Dir\sources\install.esd"
-    & dism /Export-Image /SourceImageFile:$wimFilePath /SourceIndex:1 /DestinationImageFile:$esdPath /Compress:recovery
+    $wimlib = Get-Command wimlib-imagex -ErrorAction SilentlyContinue
+    if ($wimlib) {
+        Write-Log "Converting to ESD format with wimlib-imagex (LZMS solid, multi-threaded)..."
+        & $wimlib.Source export $wimFilePath 1 $esdPath --compress=LZMS --solid
+    } else {
+        Write-Log "Converting to ESD format with DISM (/Compress:recovery)..."
+        & dism /Export-Image /SourceImageFile:$wimFilePath /SourceIndex:1 /DestinationImageFile:$esdPath /Compress:recovery
+    }
 
     # Same guard as Dismount-AndExport: never delete the source WIM unless the ESD
     # export actually succeeded.
