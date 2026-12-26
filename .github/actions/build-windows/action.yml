@@ -1,0 +1,474 @@
+name: Build Tiny11 / Nano11 Windows ISO
+description: Unified composite action that builds Tiny11 Standard, Core, Core-Gaming, or Nano11 from a prepared source ISO and publishes to GitHub Artifacts and Releases.
+
+inputs:
+  variant:
+    description: 'Build variant: standard, core, core-gaming, or nano'
+    required: true
+  windows_version:
+    description: 'Windows 11 version (e.g., 24H2, 25H2, 26H2)'
+    required: true
+  edition:
+    description: 'Windows edition (Home, Pro, Education, Pro N)'
+    required: true
+  language:
+    description: 'Language code or label (e.g., en-us, uk-ua)'
+    required: false
+    default: 'en-us'
+  windows_build:
+    description: 'Fallback Windows build number (e.g., 26200.10251) if not read from ISO metadata'
+    required: false
+    default: ''
+  iso_path:
+    description: 'Path to source Windows 11 ISO'
+    required: false
+    default: 'Win11_Source.iso'
+  account_setup:
+    description: 'Local account setup (auto-admin or classic)'
+    required: false
+    default: 'auto-admin'
+  preserve_winre:
+    description: 'Preserve winre.wim for Core/Core-Gaming/Nano builds (true/false)'
+    required: false
+    default: 'true'
+  enable_dotnet35:
+    description: 'Enable .NET Framework 3.5 for Core/Core-Gaming builds (true/false)'
+    required: false
+    default: 'false'
+  remove_defender:
+    description: 'Remove Windows Defender for Core builds (always on for core-gaming)'
+    required: false
+    default: 'false'
+  hags:
+    description: 'HAGS mode for core-gaming (on, off, leave)'
+    required: false
+    default: 'on'
+  gaming_groups_disable:
+    description: 'Optional comma-separated gaming_profile.json group names to turn OFF for core-gaming'
+    required: false
+    default: ''
+  skip_cleanup:
+    description: 'Skip temporary scratch cleanup for debugging (true/false)'
+    required: false
+    default: 'false'
+  create_release:
+    description: 'Publish GitHub Release with checksums and downloadable ISO parts (true/false)'
+    required: false
+    default: 'true'
+  github_token:
+    description: 'GITHUB_TOKEN for creating GitHub Releases'
+    required: true
+
+outputs:
+  iso_name:
+    description: 'Final built ISO filename'
+    value: ${{ steps.verify.outputs.iso_name }}
+  release_tag:
+    description: 'Generated GitHub Release tag'
+    value: ${{ steps.verify.outputs.release_tag }}
+  windows_build:
+    description: 'Detected Windows build number'
+    value: ${{ steps.verify.outputs.windows_build }}
+
+runs:
+  using: composite
+  steps:
+    - name: System information and preflight check
+      shell: pwsh
+      env:
+        INPUT_VARIANT: ${{ inputs.variant }}
+        INPUT_ISO_PATH: ${{ inputs.iso_path }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $validVariants = @('standard', 'core', 'core-gaming', 'nano')
+        if ($env:INPUT_VARIANT -notin $validVariants) {
+          throw "Invalid variant '$($env:INPUT_VARIANT)'. Expected one of: $($validVariants -join ', ')"
+        }
+        if (-not (Test-Path $env:INPUT_ISO_PATH)) {
+          throw "Source ISO not found at '$($env:INPUT_ISO_PATH)'."
+        }
+
+        Write-Output "=== Runner & Build Preflight ==="
+        Write-Output "Variant:    $($env:INPUT_VARIANT)"
+        Write-Output "Source ISO: $($env:INPUT_ISO_PATH) ($([math]::Round((Get-Item $env:INPUT_ISO_PATH).Length / 1GB, 2)) GB)"
+        $diskC = Get-PSDrive C
+        $freeC = [math]::Round($diskC.Free / 1GB, 2)
+        Write-Output "Disk C:     ${freeC} GB free"
+        if ($freeC -lt 20) {
+          throw "Insufficient free space on C: (${freeC} GB free, need at least 20 GB)."
+        }
+
+        $startUnix = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+        "BUILD_START_UNIX=$startUnix" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+    - name: Validate Core-Gaming profiles
+      if: ${{ inputs.variant == 'core-gaming' }}
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        . .\scripts\gaming-profile.ps1
+        $profile = Get-GamingProfile -Path .\config\gaming_profile.json
+        Write-Output "Validated gaming_profile.json ($($profile.groups.Count) groups)."
+        . .\scripts\essentials-profile.ps1
+        $essentials = Get-EssentialsProfile -Path .\config\essentials_profile.json
+        Write-Output "Validated essentials_profile.json."
+
+    - name: Mount source ISO and resolve image index
+      id: mount
+      shell: pwsh
+      env:
+        INPUT_ISO_PATH: ${{ inputs.iso_path }}
+        INPUT_EDITION: ${{ inputs.edition }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $isoFull = (Resolve-Path $env:INPUT_ISO_PATH).Path
+        Write-Output "Mounting ISO: $isoFull"
+
+        $mount = Mount-DiskImage -ImagePath $isoFull -PassThru -StorageType ISO
+        Start-Sleep -Seconds 3
+        $driveLetter = ($mount | Get-Volume).DriveLetter
+        if (-not $driveLetter) {
+          throw "Failed to mount source ISO or obtain drive letter."
+        }
+        Write-Output "Mounted at ${driveLetter}:"
+
+        $wimPath = "${driveLetter}:\sources\install.wim"
+        $esdPath = "${driveLetter}:\sources\install.esd"
+        $imageFile = if (Test-Path $wimPath) { $wimPath } elseif (Test-Path $esdPath) { $esdPath } else { $null }
+        if (-not $imageFile) {
+          throw "Neither install.wim nor install.esd found on ${driveLetter}:\sources."
+        }
+
+        $images = @(Get-WindowsImage -ImagePath $imageFile)
+        Write-Output "Images in $(Split-Path $imageFile -Leaf) ($($images.Count) total):"
+        foreach ($img in $images) {
+          Write-Output "  [$($img.ImageIndex)] $($img.ImageName)"
+        }
+
+        $resolvedIndex = 1
+        if ($images.Count -eq 1) {
+          $resolvedIndex = [int]$images[0].ImageIndex
+          Write-Output "Single-edition ISO detected -> using Index $resolvedIndex."
+        } else {
+          $editionPatterns = @{
+            'Home'      = '^Windows 11 Home$'
+            'Pro'       = '^Windows 11 Pro$'
+            'Education' = '^Windows 11 Education$'
+            'Pro N'     = '^Windows 11 Pro N$'
+          }
+          $fallbackIndexes = @{
+            'Home'      = 1
+            'Education' = 4
+            'Pro'       = 6
+            'Pro N'     = 7
+          }
+          $pattern = $editionPatterns[$env:INPUT_EDITION]
+          $matched = $images | Where-Object { $_.ImageName -match $pattern } | Select-Object -First 1
+          if ($matched) {
+            $resolvedIndex = [int]$matched.ImageIndex
+            Write-Output "Matched edition '$($env:INPUT_EDITION)' -> Index $resolvedIndex ($($matched.ImageName))."
+          } elseif ($fallbackIndexes.ContainsKey($env:INPUT_EDITION)) {
+            $resolvedIndex = $fallbackIndexes[$env:INPUT_EDITION]
+            Write-Warning "Exact edition name not found; falling back to Index $resolvedIndex."
+          } else {
+            throw "Could not resolve image index for edition '$($env:INPUT_EDITION)'."
+          }
+        }
+
+        "iso_drive=$driveLetter" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+        "iso_full_path=$isoFull" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+        "image_index=$resolvedIndex" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+    - name: Prepare autounattend XML
+      shell: pwsh
+      env:
+        INPUT_VARIANT: ${{ inputs.variant }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        if ($env:INPUT_VARIANT -eq 'nano') {
+          if (Test-Path 'autounattend-nano.xml') {
+            Copy-Item 'autounattend-nano.xml' 'scripts\autounattend-nano.xml' -Force
+            Write-Output "Copied autounattend-nano.xml to scripts\."
+          }
+        } else {
+          if (Test-Path 'autounattend.xml') {
+            Copy-Item 'autounattend.xml' 'scripts\autounattend.xml' -Force
+            Write-Output "Copied autounattend.xml to scripts\."
+          }
+        }
+
+    - name: Run headless Windows builder
+      shell: pwsh
+      env:
+        INPUT_VARIANT: ${{ inputs.variant }}
+        INPUT_ISO_DRIVE: ${{ steps.mount.outputs.iso_drive }}
+        INPUT_IMAGE_INDEX: ${{ steps.mount.outputs.image_index }}
+        INPUT_ACCOUNT_SETUP: ${{ inputs.account_setup }}
+        INPUT_PRESERVE_WINRE: ${{ inputs.preserve_winre }}
+        INPUT_ENABLE_DOTNET35: ${{ inputs.enable_dotnet35 }}
+        INPUT_REMOVE_DEFENDER: ${{ inputs.remove_defender }}
+        INPUT_HAGS: ${{ inputs.hags }}
+        INPUT_GAMING_DISABLE: ${{ inputs.gaming_groups_disable }}
+        INPUT_SKIP_CLEANUP: ${{ inputs.skip_cleanup }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        Set-ExecutionPolicy Bypass -Scope Process -Force
+
+        $params = @{
+          ISO   = $env:INPUT_ISO_DRIVE
+          INDEX = [int]$env:INPUT_IMAGE_INDEX
+        }
+        if ($env:INPUT_SKIP_CLEANUP -eq 'true') {
+          $params.SkipCleanup = $true
+        }
+
+        $accountSetup = if ([string]::IsNullOrWhiteSpace($env:INPUT_ACCOUNT_SETUP)) { 'auto-admin' } else { $env:INPUT_ACCOUNT_SETUP }
+        $preserveWinRE = ($env:INPUT_PRESERVE_WINRE -eq 'true')
+        $enableDotNet = ($env:INPUT_ENABLE_DOTNET35 -eq 'true')
+        $removeDefender = ($env:INPUT_REMOVE_DEFENDER -eq 'true')
+
+        $startTime = Get-Date
+        Write-Output "=== Starting $($env:INPUT_VARIANT) build (ISO=$($params.ISO):, INDEX=$($params.INDEX)) ==="
+
+        switch ($env:INPUT_VARIANT) {
+          'standard' {
+            & .\scripts\tiny11maker-headless.ps1 @params -AccountSetup $accountSetup
+          }
+          'core' {
+            & .\scripts\tiny11coremaker-headless.ps1 @params `
+              -ENABLE_DOTNET35:$enableDotNet `
+              -PreserveWinRE:$preserveWinRE `
+              -RemoveDefender:$removeDefender `
+              -AccountSetup $accountSetup
+          }
+          'core-gaming' {
+            $gamingGroups = @{}
+            if (-not [string]::IsNullOrWhiteSpace($env:INPUT_GAMING_DISABLE)) {
+              foreach ($g in ($env:INPUT_GAMING_DISABLE -split ',')) {
+                $name = $g.Trim()
+                if (-not [string]::IsNullOrWhiteSpace($name)) {
+                  $gamingGroups[$name] = $false
+                }
+              }
+            }
+            $hagsMode = if ([string]::IsNullOrWhiteSpace($env:INPUT_HAGS)) { 'on' } else { $env:INPUT_HAGS }
+            & .\scripts\tiny11coremaker-headless.ps1 @params `
+              -ENABLE_DOTNET35:$enableDotNet `
+              -PreserveWinRE:$preserveWinRE `
+              -RemoveDefender:$true `
+              -AccountSetup $accountSetup `
+              -GamingProfile `
+              -GamingGroups $gamingGroups `
+              -HagsMode $hagsMode
+          }
+          'nano' {
+            & .\scripts\nano11builder-headless.ps1 @params -PreserveWinRE:$preserveWinRE
+          }
+        }
+
+        $mins = ((Get-Date) - $startTime).TotalMinutes
+        Write-Output ("Builder finished in {0:F2} minutes." -f $mins)
+
+    - name: Verify ISO, generate checksums, and free source ISO space
+      id: verify
+      shell: pwsh
+      env:
+        INPUT_VARIANT: ${{ inputs.variant }}
+        INPUT_VERSION: ${{ inputs.windows_version }}
+        INPUT_EDITION: ${{ inputs.edition }}
+        INPUT_LANGUAGE: ${{ inputs.language }}
+        INPUT_FALLBACK_BUILD: ${{ inputs.windows_build }}
+        INPUT_ISO_FULL_PATH: ${{ steps.mount.outputs.iso_full_path }}
+        INPUT_IMAGE_INDEX: ${{ steps.mount.outputs.image_index }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+
+        $variantMeta = @{
+          'standard'    = @{ temp = 'scripts\tiny11.iso';      info = 'scripts\tiny11-buildinfo.json';     prefix = 'Tiny11';           tag = 'std';         label = 'Tiny11 Standard' }
+          'core'        = @{ temp = 'scripts\tiny11-core.iso'; info = 'scripts\tiny11core-buildinfo.json'; prefix = 'Tiny11Core';       tag = 'core';        label = 'Tiny11 Core' }
+          'core-gaming' = @{ temp = 'scripts\tiny11-core.iso'; info = 'scripts\tiny11core-buildinfo.json'; prefix = 'Tiny11CoreGaming'; tag = 'core-gaming'; label = 'Tiny11 Core-Gaming' }
+          'nano'        = @{ temp = 'scripts\nano11.iso';      info = 'scripts\nano11-buildinfo.json';     prefix = 'nano11';           tag = 'nano';        label = 'Nano11' }
+        }
+        $meta = $variantMeta[$env:INPUT_VARIANT]
+
+        if (-not (Test-Path $meta.temp)) {
+          throw "Expected built ISO '$($meta.temp)' was not created."
+        }
+
+        $buildNumber = ''
+        if (Test-Path $meta.info) {
+          try {
+            $bi = Get-Content -Path $meta.info -Raw | ConvertFrom-Json
+            $buildNumber = [string]$bi.windows_build
+          } catch {
+            Write-Warning "Could not parse $($meta.info): $_"
+          }
+        }
+        if ([string]::IsNullOrWhiteSpace($buildNumber)) {
+          $buildNumber = $env:INPUT_FALLBACK_BUILD
+        }
+        if ([string]::IsNullOrWhiteSpace($buildNumber)) {
+          throw "Unable to determine Windows build number from ISO metadata or fallback input."
+        }
+
+        $date = Get-Date -Format 'yyyy-MM-dd'
+        $cleanLang = ($env:INPUT_LANGUAGE -replace '[^a-zA-Z0-9-]', '')
+        $cleanEdition = ($env:INPUT_EDITION -replace '[^a-zA-Z0-9]', '')
+        $isoName = "$($meta.prefix)-$($env:INPUT_VERSION)-$buildNumber-$cleanLang-$cleanEdition-$date.iso"
+        $releaseTag = "$buildNumber-$($meta.tag)-$($cleanEdition.ToLowerInvariant())-$($cleanLang.ToLowerInvariant())"
+
+        Move-Item -Path $meta.temp -Destination $isoName -Force
+        $sizeBytes = (Get-Item $isoName).Length
+        $sizeGB = [math]::Round($sizeBytes / 1GB, 2)
+        Write-Output "Built ISO: $isoName (${sizeGB} GB)"
+
+        $sha256 = (Get-FileHash -Path $isoName -Algorithm SHA256).Hash
+        $md5 = (Get-FileHash -Path $isoName -Algorithm MD5).Hash
+        "$sha256  $isoName" | Out-File -FilePath "$isoName.sha256" -Encoding ASCII
+        "$md5  $isoName" | Out-File -FilePath "$isoName.md5" -Encoding ASCII
+
+        @"
+        $($meta.label) ISO Verification
+        ========================================
+        File:          $isoName
+        Variant:       $($env:INPUT_VARIANT)
+        Windows Build: $buildNumber ($($env:INPUT_VERSION))
+        Edition:       $($env:INPUT_EDITION) (Index $($env:INPUT_IMAGE_INDEX))
+        Language:      $($env:INPUT_LANGUAGE)
+        Size:          ${sizeGB} GB
+        Build Date:    $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss UTC')
+        Workflow Run:  $($env:GITHUB_SERVER_URL)/$($env:GITHUB_REPOSITORY)/actions/runs/$($env:GITHUB_RUN_ID)
+
+        SHA256: $sha256
+        MD5:    $md5
+        "@ | Out-File -FilePath "$isoName.txt" -Encoding UTF8
+
+        # Dismount and delete source ISO immediately to reclaim ~5 GB before release/artifact packaging
+        try {
+          Dismount-DiskImage -ImagePath $env:INPUT_ISO_FULL_PATH -ErrorAction SilentlyContinue | Out-Null
+        } catch {}
+        Remove-Item -Path $env:INPUT_ISO_FULL_PATH -Force -ErrorAction SilentlyContinue
+
+        "iso_name=$isoName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+        "release_tag=$releaseTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+        "windows_build=$buildNumber" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+        "iso_size_gb=$sizeGB" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+        "iso_size_bytes=$sizeBytes" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+        "iso_sha256=$sha256" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+        "iso_md5=$md5" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+        "variant_label=$($meta.label)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+    - name: Upload ISO as GitHub Artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ steps.verify.outputs.iso_name }}
+        path: |
+          ${{ steps.verify.outputs.iso_name }}
+          ${{ steps.verify.outputs.iso_name }}.sha256
+          ${{ steps.verify.outputs.iso_name }}.md5
+          ${{ steps.verify.outputs.iso_name }}.txt
+          scripts/tiny11core-gaming-buildinfo.json
+        retention-days: 7
+        compression-level: 0
+        if-no-files-found: ignore
+
+    - name: Prepare release assets (split if over 1.95 GB)
+      id: release_assets
+      if: ${{ inputs.create_release == 'true' }}
+      shell: pwsh
+      env:
+        ISO_NAME: ${{ steps.verify.outputs.iso_name }}
+        ISO_SIZE_BYTES: ${{ steps.verify.outputs.iso_size_bytes }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $maxDirectBytes = [int64](1950 * 1024 * 1024)
+        $releaseDir = "release_assets"
+        New-Item -ItemType Directory -Path $releaseDir -Force | Out-Null
+
+        Copy-Item "$($env:ISO_NAME).sha256" $releaseDir -Force
+        Copy-Item "$($env:ISO_NAME).md5" $releaseDir -Force
+        Copy-Item "$($env:ISO_NAME).txt" $releaseDir -Force
+        if (Test-Path 'scripts\tiny11core-gaming-buildinfo.json') {
+          Copy-Item 'scripts\tiny11core-gaming-buildinfo.json' $releaseDir -Force
+        }
+
+        if ([int64]$env:ISO_SIZE_BYTES -le $maxDirectBytes) {
+          Copy-Item $env:ISO_NAME $releaseDir -Force
+          "is_split=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+        } else {
+          Write-Output "ISO exceeds GitHub Release 2 GiB asset limit -> creating 1900 MB store-mode 7z volumes..."
+          $sevenZip = Get-Command 7z -ErrorAction SilentlyContinue
+          if (-not $sevenZip) { $sevenZip = Get-Item 'C:\Program Files\7-Zip\7z.exe' }
+          $archiveBase = Join-Path $releaseDir "$($env:ISO_NAME).7z"
+          & $sevenZip.Source a -mx=0 -v1900m "$archiveBase" "$($env:ISO_NAME)"
+          if ($LASTEXITCODE -ne 0) {
+            throw "7z volume splitting failed with exit code $LASTEXITCODE."
+          }
+          "is_split=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+        }
+
+    - name: Create GitHub Release
+      if: ${{ inputs.create_release == 'true' }}
+      uses: softprops/action-gh-release@v2
+      with:
+        tag_name: ${{ steps.verify.outputs.release_tag }}
+        name: ${{ steps.verify.outputs.variant_label }} ${{ inputs.windows_version }} (${{ steps.verify.outputs.windows_build }}) - ${{ inputs.edition }} [${{ inputs.language }}]
+        body: |
+          ## ${{ steps.verify.outputs.variant_label }} — Windows 11 ${{ inputs.windows_version }} (${{ steps.verify.outputs.windows_build }})
+
+          | Property | Value |
+          |----------|-------|
+          | **File** | `${{ steps.verify.outputs.iso_name }}` |
+          | **Size** | ${{ steps.verify.outputs.iso_size_gb }} GB |
+          | **Variant** | `${{ inputs.variant }}` |
+          | **Edition** | ${{ inputs.edition }} |
+          | **Language** | `${{ inputs.language }}` |
+          | **Workflow Run** | [#${{ github.run_id }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) |
+
+          ### Checksums
+          - **SHA256:** `${{ steps.verify.outputs.iso_sha256 }}`
+          - **MD5:** `${{ steps.verify.outputs.iso_md5 }}`
+
+          ### Extracting split release archives
+          If this release contains `.7z.001` / `.7z.002` parts (due to GitHub's 2 GiB per-file limit), download all parts into one folder and run:
+          ```
+          7z x ${{ steps.verify.outputs.iso_name }}.7z.001
+          ```
+          Alternatively, download the single unsplit ISO directly from the **Workflow Run Artifacts** link above.
+        draft: false
+        prerelease: false
+        token: ${{ inputs.github_token }}
+        files: release_assets/*
+
+    - name: Write workflow summary
+      if: success()
+      shell: pwsh
+      env:
+        ISO_NAME: ${{ steps.verify.outputs.iso_name }}
+        ISO_SIZE_GB: ${{ steps.verify.outputs.iso_size_gb }}
+        ISO_SHA256: ${{ steps.verify.outputs.iso_sha256 }}
+        RELEASE_TAG: ${{ steps.verify.outputs.release_tag }}
+        VARIANT_LABEL: ${{ steps.verify.outputs.variant_label }}
+        WINDOWS_BUILD: ${{ steps.verify.outputs.windows_build }}
+      run: |
+        $elapsed = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - [long]$env:BUILD_START_UNIX
+        $duration = "{0}m {1}s" -f [math]::Floor($elapsed / 60), ($elapsed % 60)
+        @"
+        ## $($env:VARIANT_LABEL) Build Complete
+        - **ISO:** ``$($env:ISO_NAME)`` ($($env:ISO_SIZE_GB) GB)
+        - **Windows Build:** ``$($env:WINDOWS_BUILD)``
+        - **Release Tag:** ``$($env:RELEASE_TAG)``
+        - **Duration:** $duration
+        - **SHA256:** ``$($env:ISO_SHA256)``
+        "@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+    - name: Upload build logs on failure
+      if: failure()
+      uses: actions/upload-artifact@v4
+      with:
+        name: build-logs-${{ inputs.variant }}-${{ inputs.edition }}-${{ github.run_id }}
+        path: |
+          **/*.log
+          *.log
+        retention-days: 7
+        if-no-files-found: ignore

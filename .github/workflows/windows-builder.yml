@@ -1,0 +1,469 @@
+name: Windows Builder (UUP Controller)
+
+on:
+  schedule:
+    # Weekly check for new Windows 11 builds on UUP dump (Sunday 00:00 UTC)
+    - cron: '0 0 * * 0'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Run mode: manual (build selected options) or auto-detect (check UUP dump for new builds)'
+        type: choice
+        required: true
+        default: 'manual'
+        options:
+          - 'manual'
+          - 'auto-detect'
+      variant:
+        description: 'Build variant (all = standard + core + core-gaming + nano with shared UUP ISO cache)'
+        type: choice
+        required: true
+        default: 'standard'
+        options:
+          - 'standard'
+          - 'core'
+          - 'core-gaming'
+          - 'nano'
+          - 'all'
+      windows_version:
+        description: 'Windows 11 version (used when windows_iso_url and uup_uuid are empty)'
+        type: choice
+        required: true
+        default: '26H2'
+        options:
+          - '26H2'
+          - '25H2'
+          - '24H2'
+      edition:
+        description: 'Windows edition'
+        type: choice
+        required: true
+        default: 'Pro'
+        options:
+          - 'Pro'
+          - 'Home'
+          - 'Education'
+          - 'Pro N'
+      language:
+        description: 'UUP language locale (e.g. en-us, uk-ua, de-de, pl-pl)'
+        type: string
+        required: false
+        default: 'en-us'
+      uup_uuid:
+        description: 'Optional pinned UUP dump build UUID (leave empty for latest build of windows_version)'
+        type: string
+        required: false
+        default: ''
+      windows_iso_url:
+        description: 'Optional direct ISO URL override. Leave EMPTY to download and build automatically via UUP dump.'
+        type: string
+        required: false
+        default: ''
+      integrate_updates:
+        description: 'Integrate latest cumulative updates during UUP conversion (AddUpdates=1)'
+        type: boolean
+        required: false
+        default: true
+      account_setup:
+        description: 'Local account setup: auto-admin (skip OOBE) or classic (create local account in OOBE)'
+        type: choice
+        required: false
+        default: 'auto-admin'
+        options:
+          - 'auto-admin'
+          - 'classic'
+      preserve_winre:
+        description: 'Preserve winre.wim (recommended for real hardware / 24H2+)'
+        type: boolean
+        required: false
+        default: true
+      enable_dotnet35:
+        description: 'Enable .NET Framework 3.5 (Core / Core-Gaming)'
+        type: boolean
+        required: false
+        default: false
+      remove_defender:
+        description: 'Remove Windows Defender completely (Core; always enabled for Core-Gaming)'
+        type: boolean
+        required: false
+        default: false
+      hags:
+        description: 'HAGS mode for Core-Gaming'
+        type: choice
+        required: false
+        default: 'on'
+        options:
+          - 'on'
+          - 'off'
+          - 'leave'
+      gaming_groups_disable:
+        description: 'Core-Gaming only: comma-separated gaming_profile.json groups to disable (e.g. disable_mpo,disable_printing)'
+        type: string
+        required: false
+        default: ''
+      create_release:
+        description: 'Publish GitHub Release (ISO split into 1.9 GB 7z parts if > 1.95 GB + checksums)'
+        type: boolean
+        required: false
+        default: true
+      skip_cleanup:
+        description: 'Skip temporary scratch cleanup (debugging)'
+        type: boolean
+        required: false
+        default: false
+      force_check:
+        description: 'Auto-detect only: force build even if latest UUP build is already tracked'
+        type: boolean
+        required: false
+        default: false
+      skip_build:
+        description: 'Auto-detect only: detect and update tracked_releases.json without building'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+  actions: write
+
+env:
+  RELEASE_TRACKING_FILE: 'tracked_releases.json'
+  POWERSHELL_TELEMETRY_OPTOUT: '1'
+
+jobs:
+  resolve:
+    name: Resolve UUP Build & Plan Matrix
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.plan.outputs.should_build }}
+      use_cache: ${{ steps.plan.outputs.use_cache }}
+      source_matrix: ${{ steps.plan.outputs.source_matrix }}
+      build_matrix: ${{ steps.plan.outputs.build_matrix }}
+      has_new: ${{ steps.plan.outputs.has_new }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+          cache-dependency-path: 'requirements.txt'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Resolve target builds and compute matrices
+        id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_MODE: ${{ github.event.inputs.mode || 'auto-detect' }}
+          INPUT_VARIANT: ${{ github.event.inputs.variant || 'standard' }}
+          INPUT_VERSION: ${{ github.event.inputs.windows_version || '26H2' }}
+          INPUT_EDITION: ${{ github.event.inputs.edition || 'Pro' }}
+          INPUT_LANGUAGE: ${{ github.event.inputs.language || 'en-us' }}
+          INPUT_UUP_UUID: ${{ github.event.inputs.uup_uuid || '' }}
+          INPUT_ISO_URL: ${{ github.event.inputs.windows_iso_url || '' }}
+          INPUT_INTEGRATE_UPDATES: ${{ github.event.inputs.integrate_updates != '' && github.event.inputs.integrate_updates || 'true' }}
+          INPUT_FORCE_CHECK: ${{ github.event.inputs.force_check || 'false' }}
+          INPUT_SKIP_BUILD: ${{ github.event.inputs.skip_build || 'false' }}
+        run: |
+          python3 - << 'EOF'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+
+          def slug(val: str) -> str:
+              return re.sub(r"[^a-z0-9]+", "-", val.lower()).strip("-")
+
+          def set_output(key: str, value: str) -> None:
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+                  fh.write(f"{key}={value}\n")
+
+          event_name = os.environ["EVENT_NAME"]
+          mode = "auto-detect" if event_name == "schedule" else os.environ["INPUT_MODE"]
+          integrate = os.environ["INPUT_INTEGRATE_UPDATES"].lower() == "true"
+          iso_url = os.environ["INPUT_ISO_URL"].strip()
+          lang = os.environ["INPUT_LANGUAGE"].strip() or "en-us"
+
+          all_variants = ["standard", "core", "core-gaming", "nano"]
+          sources_by_key = {}
+          build_jobs = []
+          has_new = False
+
+          if mode == "auto-detect":
+              cmd = [
+                  sys.executable,
+                  "scripts/release_detector.py",
+                  "--tracking-file",
+                  os.environ["RELEASE_TRACKING_FILE"],
+                  "--language",
+                  lang,
+                  "--output",
+                  "detector_output.txt",
+              ]
+              if os.environ["INPUT_FORCE_CHECK"].lower() == "true":
+                  cmd.append("--force")
+              subprocess.run(cmd, check=True)
+
+              parsed = {}
+              with open("detector_output.txt", encoding="utf-8") as fh:
+                  for line in fh:
+                      if "=" in line:
+                          k, v = line.strip().split("=", 1)
+                          parsed[k] = v
+
+              has_new = parsed.get("has_new") == "true"
+              releases = json.loads(parsed.get("new_releases", "[]"))
+              skip_build = os.environ["INPUT_SKIP_BUILD"].lower() == "true"
+
+              if has_new and not skip_build:
+                  variants = ["standard", "core", "nano"]
+                  editions = ["Home", "Pro"]
+                  for rel in releases:
+                      for ed in editions:
+                          cache_key = f"{slug(rel['version'])}-{slug(ed)}-{slug(lang)}-{rel['uup_uuid'][:8]}"
+                          if cache_key not in sources_by_key:
+                              sources_by_key[cache_key] = {
+                                  "cache_key": cache_key,
+                                  "windows_version": rel["version"],
+                                  "uup_uuid": rel["uup_uuid"],
+                                  "windows_build": rel["build_number"],
+                                  "edition": ed,
+                                  "language": lang,
+                                  "integrate_updates": str(integrate).lower(),
+                              }
+                          for var in variants:
+                              build_jobs.append({
+                                  "cache_key": cache_key,
+                                  "variant": var,
+                                  "windows_version": rel["version"],
+                                  "uup_uuid": rel["uup_uuid"],
+                                  "windows_build": rel["build_number"],
+                                  "edition": ed,
+                                  "language": lang,
+                                  "integrate_updates": str(integrate).lower(),
+                                  "windows_iso_url": "",
+                              })
+          else:
+              variant_in = os.environ["INPUT_VARIANT"]
+              variants = all_variants if variant_in == "all" else [variant_in]
+              version = os.environ["INPUT_VERSION"]
+              edition = os.environ["INPUT_EDITION"]
+              uup_uuid = os.environ["INPUT_UUP_UUID"].strip()
+              windows_build = ""
+
+              if not iso_url and not uup_uuid:
+                  proc = subprocess.run(
+                      [
+                          sys.executable,
+                          "scripts/release_detector.py",
+                          "--resolve-single",
+                          "--version",
+                          version,
+                          "--language",
+                          lang,
+                      ],
+                      check=True,
+                      capture_output=True,
+                      text=True,
+                  )
+                  rel = json.loads(proc.stdout.strip())
+                  uup_uuid = rel["uup_uuid"]
+                  windows_build = rel["build_number"]
+                  print(f"Resolved UUP build: {rel['title']} (uuid={uup_uuid}, build={windows_build})")
+
+              uuid_short = uup_uuid[:8] if uup_uuid else "custom"
+              cache_key = f"{slug(version)}-{slug(edition)}-{slug(lang)}-{uuid_short}"
+              if not iso_url:
+                  sources_by_key[cache_key] = {
+                      "cache_key": cache_key,
+                      "windows_version": version,
+                      "uup_uuid": uup_uuid,
+                      "windows_build": windows_build,
+                      "edition": edition,
+                      "language": lang,
+                      "integrate_updates": str(integrate).lower(),
+                  }
+
+              for var in variants:
+                  build_jobs.append({
+                      "cache_key": cache_key,
+                      "variant": var,
+                      "windows_version": version,
+                      "uup_uuid": uup_uuid,
+                      "windows_build": windows_build,
+                      "edition": edition,
+                      "language": lang,
+                      "integrate_updates": str(integrate).lower(),
+                      "windows_iso_url": iso_url,
+                  })
+
+          source_list = list(sources_by_key.values())
+          should_build = len(build_jobs) > 0
+          use_cache = (not iso_url) and should_build and (len(build_jobs) > len(source_list))
+
+          print(f"Planned {len(build_jobs)} build job(s), {len(source_list)} unique UUP source(s), use_cache={use_cache}")
+          set_output("should_build", "true" if should_build else "false")
+          set_output("use_cache", "true" if use_cache else "false")
+          set_output("has_new", "true" if has_new else "false")
+          set_output("source_matrix", json.dumps(source_list, separators=(",", ":")))
+          set_output("build_matrix", json.dumps(build_jobs, separators=(",", ":")))
+          EOF
+
+      - name: Commit updated tracked_releases.json
+        if: steps.plan.outputs.has_new == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "${{ env.RELEASE_TRACKING_FILE }}"
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: update tracked UUP releases ($(date -u +'%Y-%m-%d'))"
+            git push
+          fi
+
+  prepare-source:
+    name: Prepare Shared UUP ISO (${{ matrix.source.windows_version }} ${{ matrix.source.edition }} ${{ matrix.source.language }})
+    needs: resolve
+    if: needs.resolve.outputs.should_build == 'true' && needs.resolve.outputs.use_cache == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        source: ${{ fromJson(needs.resolve.outputs.source_matrix) }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Build UUP Source ISO
+        id: fetch
+        uses: ./.github/actions/fetch-source
+        with:
+          windows_version: ${{ matrix.source.windows_version }}
+          uup_uuid: ${{ matrix.source.uup_uuid }}
+          edition: ${{ matrix.source.edition }}
+          language: ${{ matrix.source.language }}
+          integrate_updates: ${{ matrix.source.integrate_updates }}
+          output_iso: Win11_Source.iso
+
+      - name: Cache source ISO as ephemeral workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: source-iso-${{ matrix.source.cache_key }}
+          path: |
+            Win11_Source.iso
+            uup-source-meta.json
+          retention-days: 1
+          compression-level: 0
+
+  build:
+    name: Build ${{ matrix.job.variant }} (${{ matrix.job.windows_version }} ${{ matrix.job.edition }} ${{ matrix.job.language }})
+    needs: [resolve, prepare-source]
+    if: always() && needs.resolve.outputs.should_build == 'true' && (needs.prepare-source.result == 'success' || needs.prepare-source.result == 'skipped')
+    runs-on: windows-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        job: ${{ fromJson(needs.resolve.outputs.build_matrix) }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Download cached UUP Source ISO
+        if: needs.resolve.outputs.use_cache == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: source-iso-${{ matrix.job.cache_key }}
+          path: .
+
+      - name: Fetch or build Source ISO directly
+        id: direct_fetch
+        if: needs.resolve.outputs.use_cache != 'true'
+        uses: ./.github/actions/fetch-source
+        with:
+          windows_version: ${{ matrix.job.windows_version }}
+          uup_uuid: ${{ matrix.job.uup_uuid }}
+          windows_iso_url: ${{ matrix.job.windows_iso_url }}
+          edition: ${{ matrix.job.edition }}
+          language: ${{ matrix.job.language }}
+          integrate_updates: ${{ matrix.job.integrate_updates }}
+          output_iso: Win11_Source.iso
+
+      - name: Resolve fallback build number from source metadata
+        id: src_meta
+        shell: pwsh
+        env:
+          MATRIX_BUILD: ${{ matrix.job.windows_build }}
+          DIRECT_BUILD: ${{ steps.direct_fetch.outputs.windows_build }}
+        run: |
+          $buildNum = $env:MATRIX_BUILD
+          if ([string]::IsNullOrWhiteSpace($buildNum)) { $buildNum = $env:DIRECT_BUILD }
+          if ([string]::IsNullOrWhiteSpace($buildNum) -and (Test-Path 'uup-source-meta.json')) {
+            try {
+              $m = Get-Content 'uup-source-meta.json' -Raw | ConvertFrom-Json
+              $buildNum = [string]$m.build
+            } catch {}
+          }
+          "windows_build=$buildNum" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Build and publish Windows ISO
+        uses: ./.github/actions/build-windows
+        with:
+          variant: ${{ matrix.job.variant }}
+          windows_version: ${{ matrix.job.windows_version }}
+          edition: ${{ matrix.job.edition }}
+          language: ${{ matrix.job.language }}
+          windows_build: ${{ steps.src_meta.outputs.windows_build }}
+          iso_path: Win11_Source.iso
+          account_setup: ${{ github.event.inputs.account_setup || 'auto-admin' }}
+          preserve_winre: ${{ github.event.inputs.preserve_winre != '' && github.event.inputs.preserve_winre || 'true' }}
+          enable_dotnet35: ${{ github.event.inputs.enable_dotnet35 || 'false' }}
+          remove_defender: ${{ github.event.inputs.remove_defender || 'false' }}
+          hags: ${{ github.event.inputs.hags || 'on' }}
+          gaming_groups_disable: ${{ github.event.inputs.gaming_groups_disable || '' }}
+          skip_cleanup: ${{ github.event.inputs.skip_cleanup || 'false' }}
+          create_release: ${{ github.event.inputs.create_release != '' && github.event.inputs.create_release || 'true' }}
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+
+  finalize:
+    name: Cleanup Ephemeral Source Cache
+    needs: [resolve, prepare-source, build]
+    if: always() && needs.resolve.outputs.use_cache == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Delete temporary source-iso-* artifacts
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const { data } = await github.rest.actions.listWorkflowRunArtifacts({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              run_id: context.runId,
+              per_page: 100
+            });
+            for (const artifact of data.artifacts) {
+              if (artifact.name.startsWith('source-iso-') && !artifact.expired) {
+                await github.rest.actions.deleteArtifact({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  artifact_id: artifact.id
+                });
+                console.log(`Deleted ephemeral cache artifact: ${artifact.name} (id=${artifact.id})`);
+              }
+            }

@@ -1,0 +1,140 @@
+name: Fetch Windows 11 Source ISO
+description: Obtains Win11_Source.iso either from a direct windows_iso_url override or automatically via UUP dump.
+
+inputs:
+  windows_version:
+    description: 'Windows 11 version (e.g., 24H2, 25H2, 26H2)'
+    required: false
+    default: '26H2'
+  uup_uuid:
+    description: 'Optional pinned UUP dump build UUID'
+    required: false
+    default: ''
+  windows_iso_url:
+    description: 'Optional direct ISO URL override. When empty, source files are fetched and built via UUP dump.'
+    required: false
+    default: ''
+  edition:
+    description: 'Windows edition (Home, Pro, Education, Pro N)'
+    required: false
+    default: 'Pro'
+  language:
+    description: 'Language locale (e.g., en-us, uk-ua)'
+    required: false
+    default: 'en-us'
+  integrate_updates:
+    description: 'Integrate latest cumulative updates during UUP conversion (true/false)'
+    required: false
+    default: 'true'
+  output_iso:
+    description: 'Output ISO file path'
+    required: false
+    default: 'Win11_Source.iso'
+
+outputs:
+  iso_path:
+    description: 'Path to the prepared source ISO'
+    value: ${{ steps.fetch.outputs.iso_path }}
+  uup_uuid:
+    description: 'Resolved UUP UUID (when built via UUP)'
+    value: ${{ steps.fetch.outputs.uup_uuid }}
+  windows_build:
+    description: 'Resolved Windows build number (when built via UUP)'
+    value: ${{ steps.fetch.outputs.windows_build }}
+  source_mode:
+    description: 'Source method used: uup or url'
+    value: ${{ steps.fetch.outputs.source_mode }}
+
+runs:
+  using: composite
+  steps:
+    - name: Ensure aria2c is installed
+      shell: pwsh
+      run: |
+        if (-not (Get-Command aria2c -ErrorAction SilentlyContinue)) {
+          Write-Output "Installing aria2c..."
+          choco install aria2 -y --no-progress
+        }
+        aria2c --version
+
+    - name: Fetch or build source ISO
+      id: fetch
+      shell: pwsh
+      env:
+        INPUT_VERSION: ${{ inputs.windows_version }}
+        INPUT_UUP_UUID: ${{ inputs.uup_uuid }}
+        INPUT_ISO_URL: ${{ inputs.windows_iso_url }}
+        INPUT_EDITION: ${{ inputs.edition }}
+        INPUT_LANGUAGE: ${{ inputs.language }}
+        INPUT_INTEGRATE_UPDATES: ${{ inputs.integrate_updates }}
+        INPUT_OUTPUT_ISO: ${{ inputs.output_iso }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $outIso = $env:INPUT_OUTPUT_ISO
+
+        if (-not [string]::IsNullOrWhiteSpace($env:INPUT_ISO_URL)) {
+          Write-Output "Custom windows_iso_url provided — downloading ISO directly via aria2c..."
+          $url = $env:INPUT_ISO_URL.Trim()
+
+          # Fast HEAD preflight to catch expired Microsoft links early
+          try {
+            $head = Invoke-WebRequest -Uri $url -Method Head -MaximumRedirection 5 -TimeoutSec 30
+            if ($head.StatusCode -ge 400) {
+              throw "HTTP $($head.StatusCode)"
+            }
+          } catch {
+            Write-Warning "HEAD preflight check returned warning: $($_.Exception.Message). Proceeding to aria2c..."
+          }
+
+          $startTime = Get-Date
+          & aria2c `
+            --console-log-level=warn `
+            --summary-interval=30 `
+            --max-connection-per-server=16 `
+            --split=16 `
+            --min-split-size=5M `
+            --max-tries=5 `
+            --retry-wait=3 `
+            --timeout=60 `
+            --connect-timeout=30 `
+            --continue=true `
+            --allow-overwrite=true `
+            --auto-file-renaming=false `
+            --file-allocation=none `
+            --check-integrity=true `
+            --out="$outIso" `
+            "$url"
+
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path $outIso)) {
+            throw "Failed to download ISO from windows_iso_url (exit code $LASTEXITCODE)."
+          }
+
+          $sizeGB = [math]::Round((Get-Item $outIso).Length / 1GB, 2)
+          $mins = ((Get-Date) - $startTime).TotalMinutes
+          Write-Output ("Downloaded custom ISO ({0} GB) in {1:F2} minutes." -f $sizeGB, $mins)
+
+          "iso_path=$outIso" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "uup_uuid=" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "windows_build=" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "source_mode=url" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          exit 0
+        }
+
+        Write-Output "No windows_iso_url provided — building source ISO directly from UUP dump..."
+        $integrate = ($env:INPUT_INTEGRATE_UPDATES -eq 'true')
+        $metaPath = "uup-source-meta.json"
+
+        & .\scripts\build-uup-iso.ps1 `
+          -WindowsVersion $env:INPUT_VERSION `
+          -UupUuid $env:INPUT_UUP_UUID `
+          -Edition $env:INPUT_EDITION `
+          -Language $env:INPUT_LANGUAGE `
+          -IntegrateUpdates $integrate `
+          -OutputIsoPath $outIso `
+          -MetadataOutPath $metaPath
+
+        $meta = Get-Content -Path $metaPath -Raw | ConvertFrom-Json
+        "iso_path=$outIso" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+        "uup_uuid=$($meta.uuid)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+        "windows_build=$($meta.build)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+        "source_mode=uup" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
